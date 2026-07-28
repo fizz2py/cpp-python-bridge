@@ -14,13 +14,18 @@ application.
 cpp_python_bridge/
 ├── CMakeLists.txt              # Root build configuration (FetchContent + Pybind11)
 ├── include/
-│   └── math_engine.hpp         # Public C++ function declarations
+│   ├── math_engine.hpp         # Day 16: free-function math engine declarations
+│   └── data_processor.hpp      # Day 17: FastProcessor class declaration
 ├── src/
-│   ├── math_engine.cpp         # Pure C++ implementation (no Python dependency)
-│   └── bindings.cpp            # Pybind11 wrapper — the only Python-aware file
+│   ├── math_engine.cpp         # Day 16: pure C++ implementation (no Python dependency)
+│   ├── data_processor.cpp      # Day 17: FastProcessor class implementation
+│   └── bindings.cpp            # Pybind11 wrapper — binds BOTH the Day 16 free
+│                                #   functions (module.def) and the Day 17
+│                                #   FastProcessor class (py::class_)
 ├── tests/
-│   └── test_math_engine.py     # Python unit tests for the compiled module
-├── app.py                      # Python bridge script / demo entry point
+│   └── test_math_engine.py     # Day 16: Python unit tests for the free functions
+├── app.py                      # Day 16: Python bridge script / demo entry point
+├── server_test.py              # Day 17: instantiates FastProcessor natively in Python
 ├── .gitignore
 └── README.md
 ```
@@ -86,6 +91,12 @@ Run the test suite:
 
 ```
 python3 tests/test_math_engine.py -v
+```
+
+Run the Day 17 OOP binding demo:
+
+```
+python3 server_test.py
 ```
 
 ## Sample Input / Output
@@ -171,6 +182,99 @@ This project defends against that at two layers:
 Together, these two layers mean the compiled module can be handed
 arbitrary, untrusted Python input and will always fail safely with a
 catchable Python exception instead of a segfault.
+
+## Day 17: Object-Oriented Bindings with `py::class_`
+
+Day 16 exposed **standalone functions** to Python (`module.def(...)`). Day 17
+adds a full **C++ class**, `FastProcessor` (`include/data_processor.hpp` /
+`src/data_processor.cpp`), exposed as a genuine Python class via `py::class_`.
+
+### How the C++ Class Is Exposed to Python
+
+```cpp
+py::class_<data_processor::FastProcessor>(module, "FastProcessor", "...")
+    .def(py::init<>(), "...")
+    .def("process_payload", &data_processor::FastProcessor::process_payload, ...)
+    .def("get_total_batches_processed", &data_processor::FastProcessor::get_total_batches_processed, ...)
+    .def("get_total_items_processed", &data_processor::FastProcessor::get_total_items_processed, ...);
+```
+
+`py::class_<T>` registers a new Python type backed by the C++ class `T`.
+`.def(py::init<>())` binds the constructor, so
+`cpp_math_engine.FastProcessor()` in Python actually heap-allocates a real
+`FastProcessor` object on the C++ side and hands Python a handle to it —
+Pybind11 manages that object's lifetime (destroying the C++ instance when
+the Python object is garbage collected). Each subsequent `.def(...)` binds
+one public method by pointer-to-member (`&FastProcessor::process_payload`),
+so calling `processor.process_payload(data)` in Python directly invokes the
+real C++ method on that specific object instance.
+
+`FastProcessor`'s two `int` counters (`totalBatchesProcessed_`,
+`totalItemsProcessed_`) are **private** — Python never gets a pointer to
+them directly. They're only reachable through the read-only accessor
+methods, matching the C++ Core Guidelines interface rule about not leaking
+mutable internals across a binding boundary. `server_test.py`'s
+"independent instances" demo confirms two `FastProcessor()` objects keep
+fully separate state, exactly as two instances of any Python class would.
+
+### How STL Container Conversion Works Here
+
+`process_payload(const std::vector<std::string>& data)` returns
+`std::unordered_map<std::string, int>`. Both directions require
+`#include <pybind11/stl.h>` in `bindings.cpp`:
+
+- **Argument**: Python passes a `list[str]`. Pybind11's `stl.h` caster
+  iterates the Python list and converts each element into a C++
+  `std::string`, building a brand-new `std::vector<std::string>` — this is
+  a full **deep copy**, not a view into the Python list's memory.
+- **Return value**: the C++ method builds a `std::unordered_map<std::string, int>`
+  on the heap; `stl.h` converts it into a brand-new Python `dict`, copying
+  every key/value pair across the boundary in the other direction.
+
+### The Deep-Copy Tax (why this matters for enterprise systems)
+
+Every call to `process_payload()` pays an **O(N)** cost just moving data
+across the language boundary, on top of the O(N) work the function itself
+does: N string conversions building the input vector, plus however many
+entries end up in the output dict. For a payload of a few thousand items
+this is invisible. For a payload of tens of millions of items called at
+high frequency, this copy — not the actual counting logic — becomes the
+bottleneck, because every single element is being re-allocated and
+re-copied by hand across two completely separate memory representations
+(a Python `PyObject*`-backed list vs. a contiguous `std::string` buffer).
+
+This is precisely why high-performance enterprise systems that need to
+move large numeric buffers between Python and C++ frequently (as opposed
+to occasional string batches like this project) move away from
+`std::vector`/`stl.h` conversion and toward **memory-mapped, zero-copy
+buffers** — most commonly NumPy arrays via Pybind11's `py::array_t<T>` (or
+the raw buffer protocol). A NumPy array's underlying data is a single
+contiguous C buffer; `py::array_t<T>` lets C++ read/write that buffer
+*in place*, through a raw pointer, with no per-element conversion and no
+duplicate allocation at all. The trade-off: zero-copy buffers require the
+data to already be a flat, homogeneous, fixed-type array (ints, floats),
+which is exactly why `std::vector<std::string>` — a container of
+variable-length, heap-allocated objects — can't be passed zero-copy the
+way a NumPy array of `double`s can.
+
+### Observations From Testing
+
+- `server_test.py` confirms `FastProcessor()` instantiates and behaves
+  like a native Python object — no special syntax needed beyond `import
+  cpp_math_engine` and calling it like any class.
+- Calling `process_payload()` twice on the *same* processor object
+  correctly accumulates `get_total_batches_processed()` /
+  `get_total_items_processed()` across calls (2 batches, 13 items total in
+  the demo run), confirming private C++ state genuinely persists on the
+  object between Python calls rather than resetting.
+- Two separate `FastProcessor()` instances were confirmed to have fully
+  independent counters (4 items vs. 1 item respectively) — no shared or
+  static state leaking between instances.
+- Passing `[1, 2, 3]` (a list of ints) into `process_payload()`, which
+  expects `list[str]`, raises a Python `TypeError` from Pybind11's own
+  argument-conversion layer — the C++ method body is never entered, so
+  there is no path to a segfault. Passing a non-list value (`"not a
+  list"`) is rejected the same way.
 
 ## Assumptions & Challenges
 

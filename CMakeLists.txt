@@ -23,15 +23,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(pybind11)
 
-
 pybind11_add_module(
     cpp_math_engine
     src/bindings.cpp
     src/math_engine.cpp
+    src/data_processor.cpp
 )
 
 target_include_directories(cpp_math_engine PRIVATE include)
-
 
 set_target_properties(cpp_math_engine PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}
