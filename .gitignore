@@ -1,0 +1,36 @@
+# Build directory
+build/
+
+# Compiled object files
+*.o
+*.obj
+
+# Compiled Python extension modules (built by CMake/Pybind11)
+*.so
+*.pyd
+*.dll
+*.dylib
+
+# Compiled binaries
+*.exe
+*.out
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+cmake_install.cmake
+Makefile
+_deps/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Editor / OS cruft
+.vscode/
+.idea/
+*.swp
+.DS_Store
