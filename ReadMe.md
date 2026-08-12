@@ -40,6 +40,7 @@ math logic itself.
 - CMake >= 3.15
 - A C++17-capable compiler (GCC, Clang, or MSVC)
 - Python 3.8+ with development headers (`python3-dev` / `python3-devel`)
+- NumPy (`pip install numpy`) — required at runtime by `server_test.py` (Day 18); not needed to compile the module
 - Internet access at first configure time (for CMake FetchContent to pull Pybind11)
 
 ## Pybind11 Integration Method
@@ -270,11 +271,193 @@ way a NumPy array of `double`s can.
 - Two separate `FastProcessor()` instances were confirmed to have fully
   independent counters (4 items vs. 1 item respectively) — no shared or
   static state leaking between instances.
-- Passing `[1, 2, 3]` (a list of ints) into `process_payload()`, which
+- Passing `[1, 2, 3]` (a list of ints) into `process_text_payload()`, which
   expects `list[str]`, raises a Python `TypeError` from Pybind11's own
   argument-conversion layer — the C++ method body is never entered, so
   there is no path to a segfault. Passing a non-list value (`"not a
   list"`) is rejected the same way.
+
+> **Note:** as of Day 18 below, the original Day 17 string-processing
+> method was renamed from `process_payload` to `process_text_payload` to
+> make room for the new zero-copy numeric `process_payload`. Its behavior
+> and error handling are otherwise unchanged from what's described above.
+
+## Day 18: Zero-Copy NumPy Buffers & Exception Translation
+
+Day 17's `process_payload` took a Python `list[str]` and paid an O(N) deep
+copy converting it into `std::vector<std::string>` on every call. Day 18
+replaces that hot path with a **zero-copy** version operating on a NumPy
+`float64` array, and adds a custom C++ → Python exception translator so
+invalid input still fails safely instead of crashing.
+
+### What Zero-Copy Architecture Is
+
+"Zero-copy" means C++ never allocates a second buffer to hold a duplicate
+of the data — it reads (and here, also writes) directly through a pointer
+into memory NumPy already allocated. Compare the two paths now on
+`FastProcessor`:
+
+| | `process_text_payload` (Day 17) | `process_payload` (Day 18) |
+|---|---|---|
+| Input | `list[str]` | `numpy.ndarray[float64]` |
+| C++ argument type | `const std::vector<std::string>&` | `py::array_t<double>` |
+| What crosses the bridge | Every string is individually re-allocated and copied into a new `std::vector` | A pointer + shape/stride metadata only |
+| Cost of the handoff itself | O(N) | O(1) |
+| Cost of the actual work | O(N) either way | O(N) either way |
+
+The handoff (getting C++ access to the data at all) drops from O(N) to
+O(1); the *processing itself* (computing statistics, normalizing) is
+still O(N) either way — there's no way to touch 10 million numbers in
+less than 10 million operations. Zero-copy eliminates the redundant
+*extra* O(N) copy that buys nothing, not the inherent O(N) work.
+
+### How `py::array_t` Works
+
+```cpp
+std::unordered_map<std::string, double> FastProcessor::process_payload(py::array_t<double> input)
+{
+    py::buffer_info buf = input.request();   // O(1): just metadata, no copy
+    ...
+    double* rawPtr = static_cast<double*>(buf.ptr);   // raw pointer into NumPy's own buffer
+    ...
+    rawPtr[i] = (rawPtr[i] - mean) / stddev;           // writes land directly in NumPy's memory
+}
+```
+
+`input.request()` asks NumPy, via the Python **buffer protocol**, for a
+`py::buffer_info` describing the array: `ptr` (raw `void*` to the first
+element), `shape`, `strides`, `itemsize`, `ndim`. Getting this description
+costs nothing proportional to the array's size — it's just reading a few
+fields off NumPy's existing `ndarray` object. `data_processor.cpp` then
+reads `rawPtr[i]` for every element to compute `count`/`mean`/`stddev`/
+`min`/`max`, and in a third pass **writes** `rawPtr[i] = ...` to z-score
+normalize the array *in place*. Because `rawPtr` points at NumPy's actual
+backing memory (not a copy), that write is visible to Python immediately
+after the call returns — `server_test.py`'s benchmark demo confirms this
+by printing `data.mean()` and `data.std()` on the original array *after*
+calling `process_payload(data)`, without ever reassigning `data`.
+
+### Memory Strides & Contiguity (the interrogation topic)
+
+A NumPy array's **stride** is how many bytes to step forward in memory to
+reach the next element along an axis. For a freshly created, packed
+`float64` array, the stride is exactly `8` bytes (`sizeof(double)`) — element
+`i+1` sits immediately after element `i`. That's what "C-contiguous" means
+for a 1-D array: `stride == itemsize`, no gaps.
+
+Slicing with a step breaks that. `arr[::2]` is a real **view** into `arr`'s
+existing memory — no data is copied — but it selects every other element,
+so its stride is `16` bytes, not `8`. The raw pointer `buf.ptr` is still
+valid and still points into real memory, but walking it with a simple
+`rawPtr[i]` loop (which assumes 8-byte steps) would read the *wrong*
+elements for a strided view, or run past the buffer's actual allocated
+extent for more exotic strides — silent data corruption at best, an
+out-of-bounds read at worst.
+
+`process_payload` guards against this explicitly, **before** touching the
+pointer:
+
+```cpp
+if (buf.strides[0] != static_cast<py::ssize_t>(sizeof(double)))
+{
+    throw DataProcessingError("... array is not contiguous ...");
+}
+```
+
+`server_test.py` demonstrates exactly this: it builds `strided_view =
+base[::2]`, confirms `strided_view.flags['C_CONTIGUOUS']` is `False`, shows
+`process_payload` correctly rejecting it with a `ValueError`, and then
+shows the fix — `np.ascontiguousarray(strided_view)`, which *does* pay a
+one-time O(N) copy to produce a freshly packed array, after which
+`process_payload` succeeds. That's the honest trade-off: zero-copy access
+requires contiguous memory; if you don't have it, the only safe options
+are (a) reject the input, or (b) pay for one copy to fix it — never guess.
+
+### How Exception Translation Works
+
+Pybind11 auto-translates a handful of standard C++ exception types
+(`std::invalid_argument` → `ValueError`, `std::runtime_error` →
+`RuntimeError`, etc.) automatically. `DataProcessingError`
+(`include/data_processor.hpp`) is a **custom** type that derives directly
+from `std::exception`, not from any of those built-ins, so Pybind11 has no
+idea what Python exception it should become — unless told. `bindings.cpp`
+registers that mapping explicitly:
+
+```cpp
+py::register_exception_translator([](std::exception_ptr p)
+{
+    try { if (p) std::rethrow_exception(p); }
+    catch (const data_processor::DataProcessingError& err)
+    {
+        PyErr_SetString(PyExc_ValueError, err.what());
+    }
+});
+```
+
+This function is installed once, at module-init time, and Pybind11 calls
+it for every C++ exception that escapes any bound function/method. It
+re-throws the active exception and catches specifically
+`DataProcessingError`, converting it into a Python `ValueError` with the
+original message via the raw CPython API `PyErr_SetString`. Anything that
+isn't a `DataProcessingError` simply isn't caught here, so it falls
+through to Pybind11's other (built-in) translators unaffected.
+
+Combined with Pybind11's own `py::array_t<double>` argument-type checking,
+this gives `process_payload` two independent safety layers:
+
+1. **Wrong Python type entirely** (e.g. a string, a list of strings) →
+   rejected by Pybind11's own argument caster → `TypeError`, C++ method
+   body never runs.
+2. **Right type, but semantically unsafe** (empty array, wrong
+   dimensionality, non-contiguous strides) → C++ validates explicitly and
+   throws `DataProcessingError` → the registered translator turns it into
+   a `ValueError` with a specific, actionable message.
+
+Neither path can reach the raw-pointer arithmetic with bad data, so
+neither path can segfault.
+
+### Benchmark Results & Observations
+
+Run via `server_test.py`, generating a 10,000,000-element `float64` NumPy
+array (~76 MB) with `numpy.random.default_rng`:
+
+```
+Array: 10,000,000 float64 elements, 76.3 MB, contiguous=True
+process_payload() returned: {'max': 113.74, 'min': -12.65, 'stddev': 12.00, 'mean': 50.00, 'count': 10000000.0}
+Elapsed time: 51.2793 ms for 10,000,000 elements
+Post-call: data.mean()=0.000000, data.std()=1.000000
+```
+
+Observations:
+
+- ~51 ms end-to-end for 10 million elements includes **three full linear
+  passes** over the data (sum/min/max, variance, normalize) — genuine
+  O(N) numerical work, not just the handoff. The buffer handoff itself
+  (`input.request()`) is O(1) and immeasurably fast regardless of array
+  size; it's the actual arithmetic, unavoidable in either architecture,
+  that dominates the 51 ms.
+- The Day 17 string path (`process_text_payload`) processed 100,000
+  strings in ~6.3 ms in the same run — proportionally, per-element, the
+  string path is far more expensive, because every element requires a
+  heap-allocated `std::string` construction/copy, versus a single
+  contiguous `memcpy`-free read of a primitive `double`.
+- The in-place normalization was confirmed by reading `data.mean()` /
+  `data.std()` on the *original* Python-side array after the call, with no
+  reassignment — proof the C++ side genuinely wrote into NumPy's own
+  memory rather than returning a new array.
+- The non-contiguous-slice rejection and recovery via
+  `np.ascontiguousarray()` both worked exactly as designed, and the 2-D
+  array / empty-array / wrong-type cases were all rejected with the
+  correct exception types (`ValueError` vs. `TypeError`).
+- Valgrind (`valgrind --leak-check=full` against a Python process running
+  this module) was checked specifically for any leak trace that
+  originates from `cpp_math_engine`'s own code calling the allocator
+  directly — none were found. (Running Valgrind against any CPython
+  process reports thousands of "possibly lost" / "still reachable" blocks
+  from CPython's own interpreter internals — import machinery, string
+  interning, object caching — regardless of whether a C extension is
+  loaded at all; those are expected noise, not leaks in this project's
+  code.)
 
 ## Assumptions & Challenges
 
@@ -295,3 +478,14 @@ way a NumPy array of `double`s can.
   `app.py` can `import cpp_math_engine` right after building without
   manually moving the compiled module out of `build/`); the `.gitignore`
   still excludes the compiled `.so`/`.pyd` regardless of where it lands.
+- (Day 18) `<pybind11/numpy.h>` needs no extra CMake configuration or
+  system NumPy C headers at compile time — `py::array_t` is implemented
+  entirely on top of the generic Python buffer protocol, so `CMakeLists.txt`
+  is unchanged from Day 17 despite the new NumPy integration. NumPy itself
+  is only needed at *runtime*, by the Python interpreter running
+  `server_test.py` (`pip install numpy`).
+- (Day 18) The original `process_payload(list[str])` from Day 17 was
+  renamed to `process_text_payload` to free up the `process_payload` name
+  for the new zero-copy `py::array_t<double>` signature, per the literal
+  Daily Drop requirement that `process_payload()` itself accept
+  `py::array_t<double>`. Both methods remain available on `FastProcessor`.
